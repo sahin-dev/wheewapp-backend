@@ -455,6 +455,10 @@ model ParkingHandoff {
   longitude   Float
   approxLatitude  Float?
   approxLongitude Float?
+  // How the release was triggered (manual tap vs. car Bluetooth / accelerometer)
+  source          ParkingSaveSource       @default(MANUAL)
+  detectionMethod ParkingDetectionMethod?
+  confidence      Float?
   status      HandoffStatus @default(AVAILABLE)
   expiresAt   DateTime
   acceptedAt  DateTime?
@@ -497,6 +501,7 @@ model SavedParkingLocation {
   accuracy   Float?
   confidence Float?
   source     ParkingSaveSource @default(MANUAL)
+  detectionMethod ParkingDetectionMethod?
   note       String?
   photoUrl   String?
   isActive   Boolean           @default(true)
@@ -625,6 +630,13 @@ enum ParkingSearchStatus {
 enum ParkingSaveSource {
   AUTO
   MANUAL
+}
+
+enum ParkingDetectionMethod {
+  MANUAL
+  BLUETOOTH
+  ACCELEROMETER
+  BLUETOOTH_AND_ACCELEROMETER
 }
 
 enum PaidParkingPromptStatus {

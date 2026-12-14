@@ -66,15 +66,17 @@ export class DocumentExpiryCheckService {
             continue; // already notified for the applicable tier
           }
 
-          if (!(doc.user as any).fcm_token) {
-            continue;
-          }
-
-          await this.notificationDispatcher.dispatchDocumentExpiryNotification(
+          // Delivery no longer depends on an FCM token: the dispatcher also
+          // writes an in-app notification and sends an email.
+          const delivered = await this.notificationDispatcher.dispatchDocumentExpiryNotification(
             doc.user,
             doc,
             daysUntilExpiry,
           );
+
+          if (!delivered) {
+            continue; // retry on the next run
+          }
 
           await this.prismaService.userDocument.update({
             where: { id: doc.id },
@@ -111,14 +113,14 @@ export class DocumentExpiryCheckService {
 
       for (const doc of expiredDocuments) {
         try {
-          if (!(doc.user as any).fcm_token) {
-            continue;
-          }
-
-          await this.notificationDispatcher.dispatchDocumentExpiredNotification(
+          const delivered = await this.notificationDispatcher.dispatchDocumentExpiredNotification(
             doc.user,
             doc,
           );
+
+          if (!delivered) {
+            continue; // retry on the next run
+          }
 
           await this.prismaService.userDocument.update({
             where: { id: doc.id },
@@ -146,8 +148,8 @@ export class DocumentExpiryCheckService {
    * Manual trigger for document expiry check (for testing or manual invocation)
    */
   async manualCheckExpiringDocuments() {
-    this.logger.log('Manual trigger: checking expiring documents...');
-    await this.checkExpiringDocuments();
+    this.logger.log('Manual trigger: checking expiring and expired documents...');
+    await this.runDailyExpiryChecks();
   }
 
   /**

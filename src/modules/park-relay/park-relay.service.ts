@@ -22,6 +22,8 @@ import {
   CreateParkingAreaRatingDto,
   CreateParkingHandoffDto,
   CreateParkingSessionDto,
+  DepartureEventDto,
+  ParkingDetectionMethodDto,
   ParkingSaveSourceDto,
   ParkedEventDto,
   SaveParkingLocationDto,
@@ -32,6 +34,7 @@ import {
   UpdateParkingModeDto,
   ViewportParkingAreaDto,
 } from './dtos/park-relay.dto';
+import { buildParkingAreaMapDisplay, MAP_Z_INDEX } from './utils/map-display.util';
 
 @Injectable()
 export class ParkRelayService implements OnModuleInit, OnModuleDestroy {
@@ -168,10 +171,15 @@ export class ParkRelayService implements OnModuleInit, OnModuleDestroy {
     const handoff = await this.prismaService.parkingHandoff.create({
       data: {
         releaserId: userId,
+        spotId: dto.spotId,
         latitude: dto.latitude,
         longitude: dto.longitude,
         approxLatitude: approximateLocation.latitude,
         approxLongitude: approximateLocation.longitude,
+        source: (dto.source ?? ParkingSaveSourceDto.MANUAL) as any,
+        detectionMethod: (dto.detectionMethod
+          ?? (dto.source === ParkingSaveSourceDto.AUTO ? undefined : ParkingDetectionMethodDto.MANUAL)) as any,
+        confidence: dto.confidence,
         expiresAt,
         status: 'AVAILABLE',
       },
@@ -187,6 +195,8 @@ export class ParkRelayService implements OnModuleInit, OnModuleDestroy {
       ),
     );
 
+    const areasBySpotId = await this.getParkingAreaSummariesBySpotIds([handoff.spotId]);
+
     return this.attachParkingAreaSummary(
       {
         ...handoff,
@@ -194,9 +204,66 @@ export class ParkRelayService implements OnModuleInit, OnModuleDestroy {
         radiusMeters: this.HANDOFF_RADIUS_METERS,
         notifiedSeekers: seekers.length,
         approximateLocation,
+        mapDisplay: this.releasedSpotMapDisplay(),
       },
-      new Map(),
+      areasBySpotId,
     );
+  }
+
+  /**
+   * Automatic release: the app detected the user driving away (car Bluetooth
+   * connected and/or accelerometer reports driving). Releases the user's
+   * active saved parking spot. Idempotent: repeated events while a handoff is
+   * still open return that handoff instead of failing.
+   */
+  async processDepartureEvent(userId: string, dto: DepartureEventDto) {
+    await this.cleanupExpiredHandoffs();
+
+    const openHandoff = await this.prismaService.parkingHandoff.findFirst({
+      where: {
+        releaserId: userId,
+        status: 'AVAILABLE',
+        expiresAt: { gt: new Date() },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    if (openHandoff) {
+      return {
+        handoff: { ...openHandoff, mapDisplay: this.releasedSpotMapDisplay() },
+        created: false,
+        usedSavedParkingLocation: false,
+      };
+    }
+
+    const savedParking = await this.prismaService.savedParkingLocation.findFirst({
+      where: { userId, isActive: true },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    const latitude = savedParking?.latitude ?? dto.latitude;
+    const longitude = savedParking?.longitude ?? dto.longitude;
+
+    if (latitude === undefined || longitude === undefined) {
+      throw new BadRequestException(
+        'No active saved parking location to release; send latitude and longitude.',
+      );
+    }
+
+    const handoff = await this.createHandoff(userId, {
+      latitude,
+      longitude,
+      spotId: savedParking?.spotId ?? undefined,
+      source: ParkingSaveSourceDto.AUTO,
+      detectionMethod: dto.detectionMethod,
+      confidence: dto.confidence,
+    });
+
+    return {
+      handoff,
+      created: true,
+      usedSavedParkingLocation: Boolean(savedParking),
+    };
   }
 
   async acceptHandoff(userId: string, handoffId: string) {
@@ -416,6 +483,7 @@ export class ParkRelayService implements OnModuleInit, OnModuleDestroy {
         latitude: handoff.latitude,
         longitude: handoff.longitude,
         hasExactLocation: true,
+        mapDisplay: this.releasedSpotMapDisplay(),
         distanceMeters: Math.round(
           this.geolocationService.calculateDistance(
             latitude,
@@ -486,6 +554,7 @@ export class ParkRelayService implements OnModuleInit, OnModuleDestroy {
       latitude: responseLatitude,
       longitude: responseLongitude,
       hasExactLocation: canSeeExactLocation,
+      mapDisplay: this.releasedSpotMapDisplay(),
       distanceMeters,
       googleMapsLink: canSeeExactLocation
         ? this.buildGoogleMapsLink(handoff.latitude, handoff.longitude, 'driving')
@@ -520,6 +589,10 @@ export class ParkRelayService implements OnModuleInit, OnModuleDestroy {
       accuracy: dto.accuracy,
       confidence: dto.confidence,
       source: dto.source ?? ParkingSaveSourceDto.MANUAL,
+      detectionMethod: (dto.detectionMethod
+        ?? ((dto.source ?? ParkingSaveSourceDto.MANUAL) === ParkingSaveSourceDto.MANUAL
+          ? ParkingDetectionMethodDto.MANUAL
+          : undefined)) as any,
       note: dto.note,
       photoUrl: dto.photoUrl,
       isActive: true,
@@ -946,7 +1019,7 @@ export class ParkRelayService implements OnModuleInit, OnModuleDestroy {
     this.validatePolygon(dto.polygon);
     const parkingAreaTypes = this.normalizeParkingAreaTypes(dto.parkingAreaTypes);
 
-    return this.prismaService.parkingArea.create({
+    const area = await this.prismaService.parkingArea.create({
       data: {
         name: dto.name,
         description: dto.description,
@@ -965,20 +1038,24 @@ export class ParkRelayService implements OnModuleInit, OnModuleDestroy {
         createdById: adminId,
       },
     });
+
+    return this.withMapDisplay(area);
   }
 
   async submitParkingAreaPoint(userId: string, dto: SubmitParkingAreaPointDto) {
     this.validateCoordinates(dto.centerLat, dto.centerLng);
     const parkingAreaTypes = this.normalizeParkingAreaTypes(dto.parkingAreaTypes);
+    const parkingCost = dto.parkingCost ?? ParkingCost.FREE;
 
-    return this.prismaService.parkingArea.create({
+    const area = await this.prismaService.parkingArea.create({
       data: {
-        name: dto.name,
+        name: dto.name ?? null,
         description: dto.description,
         centerLat: dto.centerLat,
         centerLng: dto.centerLng,
-        parkingCost: dto.parkingCost as any,
-        parkingFee: dto.parkingFee,
+        parkingCost: parkingCost as any,
+        // A fee only makes sense for paid parking.
+        parkingFee: parkingCost === ParkingCost.PAID ? dto.parkingFee : null,
         parkingAreaTypes: parkingAreaTypes as any,
         disabledFacilityLocation: this.resolveDisabledFacilityLocation(
           parkingAreaTypes,
@@ -989,6 +1066,8 @@ export class ParkRelayService implements OnModuleInit, OnModuleDestroy {
         createdById: userId,
       },
     });
+
+    return this.withMapDisplay(area);
   }
 
   async getParkingAreas(page = 1, limit = 20, isActive?: boolean) {
@@ -1004,7 +1083,12 @@ export class ParkRelayService implements OnModuleInit, OnModuleDestroy {
       this.prismaService.parkingArea.count({ where }),
     ]);
 
-    return { areas, total, page: Number(page), limit: Number(limit) };
+    return {
+      areas: areas.map((area) => this.withMapDisplay(area)),
+      total,
+      page: Number(page),
+      limit: Number(limit),
+    };
   }
 
   async searchParkingAreas(query: SearchParkingAreaDto) {
@@ -1080,7 +1164,7 @@ export class ParkRelayService implements OnModuleInit, OnModuleDestroy {
       : areas;
 
     return {
-      areas: areasWithDistance.slice(skip, skip + limit),
+      areas: areasWithDistance.slice(skip, skip + limit).map((area) => this.withMapDisplay(area)),
       total: areasWithDistance.length,
       page,
       limit,
@@ -1110,7 +1194,8 @@ export class ParkRelayService implements OnModuleInit, OnModuleDestroy {
         googleMapsLink: this.buildGoogleMapsLink(area.centerLat, area.centerLng, 'driving'),
       }))
       .filter((area) => area.distanceMeters <= Number(radiusMeters))
-      .sort((a, b) => a.distanceMeters - b.distanceMeters);
+      .sort((a, b) => a.distanceMeters - b.distanceMeters)
+      .map((area) => this.withMapDisplay(area));
   }
 
   async getParkingAreasInViewport(query: ViewportParkingAreaDto) {
@@ -1161,7 +1246,7 @@ export class ParkRelayService implements OnModuleInit, OnModuleDestroy {
     ]);
 
     return {
-      areas: areas.map((area) => ({
+      areas: areas.map((area) => this.withMapDisplay({
         ...area,
         googleMapsLink: this.buildGoogleMapsLink(
           area.centerLat,
@@ -1199,7 +1284,7 @@ export class ParkRelayService implements OnModuleInit, OnModuleDestroy {
       ? this.normalizeParkingAreaTypes(dto.parkingAreaTypes)
       : area.parkingAreaTypes as ParkingAreaType[];
 
-    return this.prismaService.parkingArea.update({
+    const updated = await this.prismaService.parkingArea.update({
       where: { id: areaId },
       data: {
         name: dto.name,
@@ -1221,6 +1306,8 @@ export class ParkRelayService implements OnModuleInit, OnModuleDestroy {
         isActive: dto.isActive,
       },
     });
+
+    return this.withMapDisplay(updated);
   }
 
   async deleteParkingArea(areaId: string) {
@@ -1517,13 +1604,17 @@ export class ParkRelayService implements OnModuleInit, OnModuleDestroy {
     const title = 'Parking spot opening nearby';
     const message = 'A driver is leaving a parking spot near you';
     const approximateLocation = this.getHandoffApproximateLocation(handoff);
+    // Exact coordinates so the app can pin the released spot precisely
+    // (approximate ones were ~100 m off). approximateLocation kept for old app builds.
     const payload = {
       handoffId: handoff.id,
-      latitude: approximateLocation.latitude,
-      longitude: approximateLocation.longitude,
+      latitude: handoff.latitude,
+      longitude: handoff.longitude,
+      approximateLocation,
       expiresAt: handoff.expiresAt,
       distanceMeters,
-      hasExactLocation: false,
+      hasExactLocation: true,
+      mapDisplay: this.releasedSpotMapDisplay(),
       type: 'PARK_RELAY_HANDOFF',
     };
 
@@ -1542,7 +1633,13 @@ export class ParkRelayService implements OnModuleInit, OnModuleDestroy {
       });
 
       if (user?.fcm_token) {
-        await this.firebaseClient.sendPushNotification(user.fcm_token, title, message);
+        await this.firebaseClient.sendPushNotification(user.fcm_token, title, message, {
+          type: payload.type,
+          handoffId: payload.handoffId,
+          latitude: payload.latitude,
+          longitude: payload.longitude,
+          expiresAt: payload.expiresAt,
+        });
       }
 
       // Real-time socket notification for online seekers
@@ -1902,6 +1999,26 @@ export class ParkRelayService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
+  /**
+   * Map hint for a released spot (red pin): always drawn above every other pin.
+   */
+  private releasedSpotMapDisplay() {
+    return { pinType: 'RELEASED_SPOT' as const, zIndex: MAP_Z_INDEX.RELEASED_SPOT };
+  }
+
+  /**
+   * Adds ready-to-draw map geometry (footprint + disabled-parking hatching).
+   */
+  private withMapDisplay<T extends {
+    centerLat: number;
+    centerLng: number;
+    polygon?: unknown;
+    parkingAreaTypes?: string[] | null;
+    disabledFacilityLocation?: string | null;
+  }>(area: T) {
+    return { ...area, mapDisplay: buildParkingAreaMapDisplay(area) };
+  }
+
   private buildApproximateLocation(latitude: number, longitude: number) {
     return {
       latitude: Math.round((latitude + 0.0007) * 1000) / 1000,
@@ -1935,6 +2052,13 @@ export class ParkRelayService implements OnModuleInit, OnModuleDestroy {
     }
 
     if (handoff.releaserId === userId) {
+      return true;
+    }
+
+    // A released spot is pinned at its exact position for everyone while it is
+    // still available, the same as disabled / EV parking areas. Once someone
+    // has claimed it, only the participants keep the exact position.
+    if (handoff.status === 'AVAILABLE') {
       return true;
     }
 

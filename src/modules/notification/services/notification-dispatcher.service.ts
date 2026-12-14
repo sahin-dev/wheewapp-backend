@@ -5,6 +5,9 @@ import { NotificationEventService } from './notification-event.service';
 import { NotificationPreferenceService } from './notification-preference.service';
 import { FireBaseClient } from '../providers/firebase.provider';
 import { NotificationEventTypeEnum } from '../dtos/notification-event.dto';
+import { SMTPProvider } from '../../../common/providres/smtp.provider';
+import { EMIT_EVENTS } from '../../chat/enums/events.enum';
+import documentExpiryEmailTemplate, { documentLabel } from '../../../common/templates/documentExpiry.template';
 
 @Injectable()
 export class NotificationDispatcherService {
@@ -19,6 +22,8 @@ export class NotificationDispatcherService {
     @Optional()
     @Inject('SOCKET_ROOM_SERVICE')
     private readonly socketRoomService?: any,
+    @Optional()
+    private readonly smtpProvider?: SMTPProvider,
   ) {}
 
   /**
@@ -772,126 +777,136 @@ export class NotificationDispatcherService {
   }
 
   /**
-   * Dispatch document expiry notification when document is expiring soon
+   * Dispatch document expiry notification when document is expiring soon.
+   * Delivers on every channel the user can receive: in-app event (always),
+   * push (when an FCM token exists) and email (when an address exists).
+   * Returns true when at least one channel delivered, so the caller only
+   * marks the threshold as notified when the user was actually reached.
    */
   async dispatchDocumentExpiryNotification(
     user: any,
     document: any,
     daysUntilExpiry: number,
-  ): Promise<void> {
-    try {
-      this.logger.log(
-        `Dispatching document expiry notification for user ${user.id}`,
-      );
-
-      // Check if user has notifications enabled
-      const isNotificationEnabled =
-        await this.notificationPreferenceService.isNotificationEnabled(user.id, 'document');
-
-      if (!isNotificationEnabled || !user.fcm_token) {
-        this.logger.debug(
-          `User ${user.id} has notifications disabled or no FCM token`,
-        );
-        return;
-      }
-
-      // Create notification event
-      const eventPayload = {
-        documentId: document.id,
-        documentType: document.document_type,
-        expiryDate: document.expiry_date,
-        daysUntilExpiry: daysUntilExpiry,
-      };
-
-      await this.notificationEventService.createEvent({
-        userId: user.id,
-        eventType: NotificationEventTypeEnum.DOCUMENT_EXPIRING_SOON,
-        title: `Your ${document.document_type} Document Expiring Soon`,
-        message: `Your ${document.document_type} document will expire in ${daysUntilExpiry} days. Please renew it to avoid service interruption.`,
-        payload: eventPayload as Record<string, any>,
-      });
-
-      // Send FCM push notification only if user is not online
-      const isOnline = await this.isUserOnline(user.id);
-      if (!isOnline) {
-        await this.firebaseClient.sendPushNotification(
-          user.fcm_token,
-          `${document.document_type} Document Expiring Soon`,
-          `Your document expires in ${daysUntilExpiry} days. Please renew it now.`,
-        );
-      } else {
-        this.logger.debug(`Skipping push notification for online user ${user.id}`);
-      }
-
-      this.logger.log(
-        `Document expiry notification sent to user ${user.id} for ${document.document_type}`,
-      );
-    } catch (err) {
-      this.logger.error(
-        `Failed to dispatch document expiry notification for user ${user.id}:`,
-        err,
-      );
-    }
+  ): Promise<boolean> {
+    const label = documentLabel(document.document_type);
+    const dayWord = daysUntilExpiry === 1 ? 'day' : 'days';
+    return this.dispatchDocumentNotification(user, document, {
+      eventType: NotificationEventTypeEnum.DOCUMENT_EXPIRING_SOON,
+      title: `Your ${label} expires in ${daysUntilExpiry} ${dayWord}`,
+      message: `Your ${label} will expire in ${daysUntilExpiry} ${dayWord}. Please renew it to avoid service interruption.`,
+      emailSubject: `Reminder: your ${label} expires in ${daysUntilExpiry} ${dayWord}`,
+      daysUntilExpiry,
+    });
   }
 
   /**
-   * Dispatch document expired notification when document has expired
+   * Dispatch document expired notification when document has expired.
+   * Same channels and return value as dispatchDocumentExpiryNotification.
    */
   async dispatchDocumentExpiredNotification(
     user: any,
     document: any,
-  ): Promise<void> {
-    try {
-      this.logger.log(
-        `Dispatching document expired notification for user ${user.id}`,
-      );
+  ): Promise<boolean> {
+    const label = documentLabel(document.document_type);
+    return this.dispatchDocumentNotification(user, document, {
+      eventType: NotificationEventTypeEnum.DOCUMENT_EXPIRED,
+      title: `Your ${label} has expired`,
+      message: `Your ${label} has expired. Please renew it and upload the new document.`,
+      emailSubject: `Your ${label} has expired`,
+      daysUntilExpiry: 0,
+    });
+  }
 
-      // Check if user has notifications enabled
+  private async dispatchDocumentNotification(
+    user: { id: string; fcm_token?: string | null; email?: string | null; nick_name?: string | null; name?: string | null },
+    document: any,
+    content: {
+      eventType: NotificationEventTypeEnum;
+      title: string;
+      message: string;
+      emailSubject: string;
+      daysUntilExpiry: number;
+    },
+  ): Promise<boolean> {
+    try {
       const isNotificationEnabled =
         await this.notificationPreferenceService.isNotificationEnabled(user.id, 'document');
 
-      if (!isNotificationEnabled || !user.fcm_token) {
-        this.logger.debug(
-          `User ${user.id} has notifications disabled or no FCM token`,
-        );
-        return;
+      if (!isNotificationEnabled) {
+        this.logger.debug(`User ${user.id} has document notifications disabled`);
+        return false;
       }
 
-      // Create notification event
       const eventPayload = {
+        type: content.eventType,
         documentId: document.id,
         documentType: document.document_type,
         expiryDate: document.expiry_date,
+        daysUntilExpiry: content.daysUntilExpiry,
       };
 
+      let delivered = false;
+
+      // 1. In-app notification list — works even without push or email.
       await this.notificationEventService.createEvent({
         userId: user.id,
-        eventType: NotificationEventTypeEnum.DOCUMENT_EXPIRED,
-        title: `Your ${document.document_type} Document Has Expired`,
-        message: `Your ${document.document_type} document has expired. You must renew it immediately to continue using our services.`,
+        eventType: content.eventType,
+        title: content.title,
+        message: content.message,
         payload: eventPayload as Record<string, any>,
       });
+      delivered = true;
 
-      // Send FCM push notification only if user is not online
-      const isOnline = await this.isUserOnline(user.id);
-      if (!isOnline) {
-        await this.firebaseClient.sendPushNotification(
-          user.fcm_token,
-          `⚠️ ${document.document_type} Document Expired`,
-          'Your document has expired. Please renew it immediately.',
+      // 2. Real-time socket event for users with the app open.
+      try {
+        this.socketRoomService?.emitToUser?.(user.id, EMIT_EVENTS.DOCUMENT_EXPIRY, {
+          title: content.title,
+          message: content.message,
+          ...eventPayload,
+        });
+      } catch (err: any) {
+        this.logger.warn(`Socket emit for document notification failed: ${err?.message}`);
+      }
+
+      // 3. Push notification (sent even when online: a socket event alone is
+      //    easy to miss and the in-app list is not a system notification).
+      if (user.fcm_token) {
+        try {
+          await this.firebaseClient.sendPushNotification(
+            user.fcm_token,
+            content.title,
+            content.message,
+            eventPayload,
+          );
+        } catch (err: any) {
+          this.logger.warn(`Push for document notification to user ${user.id} failed: ${err?.message}`);
+        }
+      }
+
+      // 4. Email.
+      if (user.email && this.smtpProvider) {
+        await this.smtpProvider.sendMail(
+          user.email,
+          content.emailSubject,
+          documentExpiryEmailTemplate({
+            name: user.nick_name || user.name,
+            documentType: document.document_type,
+            expiryDate: document.expiry_date,
+            daysUntilExpiry: content.daysUntilExpiry,
+          }),
         );
-      } else {
-        this.logger.debug(`Skipping push notification for online user ${user.id}`);
       }
 
       this.logger.log(
-        `Document expired notification sent to user ${user.id} for ${document.document_type}`,
+        `Document notification (${content.eventType}) sent to user ${user.id} for ${document.document_type}`,
       );
+      return delivered;
     } catch (err) {
       this.logger.error(
-        `Failed to dispatch document expired notification for user ${user.id}:`,
+        `Failed to dispatch document notification for user ${user.id}:`,
         err,
       );
+      return false;
     }
   }
 

@@ -21,6 +21,7 @@ import {
   CreateParkingAreaRatingDto,
   CreateParkingHandoffDto,
   CreateParkingSessionDto,
+  DepartureEventDto,
   ParkedEventDto,
   SaveParkingLocationDto,
   SearchParkingAreaDto,
@@ -184,6 +185,16 @@ export class ParkRelayController {
     @Body() dto: ParkedEventDto,
   ) {
     return this.parkRelayService.processParkedEvent(userId, dto);
+  }
+
+  @Post('departure-event')
+  @HttpCode(200)
+  @ResponseMessage('Departure event processed successfully')
+  async processDepartureEvent(
+    @GetUser('id') userId: string,
+    @Body() dto: DepartureEventDto,
+  ) {
+    return this.parkRelayService.processDepartureEvent(userId, dto);
   }
 
   @Get('saved-parking/me')

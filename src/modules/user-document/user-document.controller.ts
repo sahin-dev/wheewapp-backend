@@ -18,7 +18,7 @@ import {
 import { FileInterceptor } from '@nestjs/platform-express';
 import { diskStorage } from 'multer';
 import { randomUUID } from 'crypto';
-import { UserRole } from 'generated/prisma/enums';
+import { DocumentType, UserRole } from 'generated/prisma/enums';
 import { UserDocumentService } from './services/user-document.service';
 import { DocumentExpiryCheckService } from './services/document-expiry-check.service';
 import {
@@ -332,6 +332,7 @@ export class UserDocumentController {
    * Only for development/admin purposes
    */
   @Post('check-expiry/manual')
+  @Roles(UserRole.ADMIN)
   @ResponseMessage('Document expiry check completed successfully')
   async manualCheckExpiringDocuments(): Promise<{ message: string }> {
     try {
@@ -360,14 +361,32 @@ export class UserDocumentController {
   async getAllUserDocumentsAdmin(
     @Req() request: Request,
     @Query('userId') userId?: string,
-  ): Promise<{ documents: any[]; total: number }> {
+    @Query('status') status?: string,
+    @Query('documentType') documentType?: string,
+  ): Promise<{ documents: any[]; total: number; pendingCount: number }> {
     try {
       const payload = request['payload'] as TokenPayload;
+      const normalizedStatus = (status ?? 'all').toLowerCase();
+      if (!['pending', 'verified', 'all'].includes(normalizedStatus)) {
+        throw new BadRequestException('status must be one of: pending, verified, all');
+      }
+      if (documentType && !Object.values(DocumentType).includes(documentType as DocumentType)) {
+        throw new BadRequestException(
+          `documentType must be one of: ${Object.values(DocumentType).join(', ')}`,
+        );
+      }
+
       this.logger.log(
-        `Admin ${payload.id} fetching user documents${userId ? ` for user ${userId}` : ' (all users)'}`,
+        `Admin ${payload.id} fetching ${normalizedStatus} user documents${userId ? ` for user ${userId}` : ' (all users)'}`,
       );
 
-      const documents = await this.userDocumentService.getAllUserDocumentsForAdmin(userId);
+      const [documents, pendingCount] = await Promise.all([
+        this.userDocumentService.getAllUserDocumentsForAdmin(userId, {
+          status: normalizedStatus as 'pending' | 'verified' | 'all',
+          documentType,
+        }),
+        this.userDocumentService.countPendingDocuments(),
+      ]);
 
       const documentsDto = documents.map((doc) => ({
         id: doc.id,
@@ -387,6 +406,7 @@ export class UserDocumentController {
       return {
         documents: documentsDto,
         total: documentsDto.length,
+        pendingCount,
       };
     } catch (err: any) {
       this.logger.error(`Error fetching user documents: ${err.message}`);
@@ -402,12 +422,19 @@ export class UserDocumentController {
   @ResponseMessage('Document verification status updated successfully')
   async verifyDocument(
     @Param('documentId') documentId: string,
-    @Body('is_verified') is_verified: boolean,
+    @Body('is_verified') is_verified: unknown,
   ) {
-    if (is_verified === undefined) {
-      throw new BadRequestException('is_verified body parameter is required');
+    // Accept JSON booleans and form-data strings; never treat "false" as truthy.
+    const parsed =
+      is_verified === true || is_verified === 'true'
+        ? true
+        : is_verified === false || is_verified === 'false'
+          ? false
+          : undefined;
+    if (parsed === undefined) {
+      throw new BadRequestException('is_verified body parameter is required (true or false)');
     }
-    return this.userDocumentService.verifyDocument(documentId, is_verified);
+    return this.userDocumentService.verifyDocument(documentId, parsed);
   }
 }
 

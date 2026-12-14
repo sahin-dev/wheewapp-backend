@@ -790,11 +790,15 @@ export class AuthService {
             data: { otp, otp_expires: otpExpires }
         });
 
-        this.smtpProvider.sendMail(
+        const sent = await this.smtpProvider.sendMail(
             email,
-            "OTP for email veirification",
+            "OTP for email verification",
             otpEmailTemplate({ otp })
         );
+
+        if (!sent) {
+            throw new InternalServerErrorException("Could not send the OTP email. Please try again shortly.");
+        }
 
         return { message: "OTP sent successfully" };
     }
@@ -825,10 +829,14 @@ export class AuthService {
 
         const code = this.generateEmailVerificationCode()
         const expirationTime = new Date(Date.now() + 10 * 60 * 1000)
-        this.prismaService.user.update({ where: { id: userId }, data: { otp: code, otp_expires: expirationTime } })
-        const emailTemplate = ({ name, verificationCode: code, verificationCodeExpire: 10 })
+        // Prisma queries are lazy: without await this update never runs and the
+        // emailed code can never be verified.
+        await this.prismaService.user.update({ where: { id: userId }, data: { otp: code, otp_expires: expirationTime } })
 
-        this.smtpProvider.sendMail(email, "Email Verification code", otpEmailTemplate({ name, otp: code }))
+        const sent = await this.smtpProvider.sendMail(email, "Email Verification code", otpEmailTemplate({ name, otp: code }))
+        if (!sent) {
+            throw new InternalServerErrorException("Could not send the verification email. Please try again shortly.")
+        }
     }
 
     /**

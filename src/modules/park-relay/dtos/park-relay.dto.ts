@@ -28,6 +28,19 @@ export enum ParkingSaveSourceDto {
   MANUAL = 'MANUAL',
 }
 
+/**
+ * What told the app that the car parked / left:
+ * - BLUETOOTH: car audio/hands-free Bluetooth connected or disconnected
+ * - ACCELEROMETER: phone motion (activity recognition) switched driving <-> walking
+ * - BLUETOOTH_AND_ACCELEROMETER: both signals agreed (highest confidence)
+ */
+export enum ParkingDetectionMethodDto {
+  MANUAL = 'MANUAL',
+  BLUETOOTH = 'BLUETOOTH',
+  ACCELEROMETER = 'ACCELEROMETER',
+  BLUETOOTH_AND_ACCELEROMETER = 'BLUETOOTH_AND_ACCELEROMETER',
+}
+
 export class ParkingCoordinatesDto {
   @IsNumber()
   latitude: number;
@@ -46,7 +59,51 @@ export class UpdateParkingModeDto extends ParkingCoordinatesDto {
   confidence?: number;
 }
 
-export class CreateParkingHandoffDto extends ParkingCoordinatesDto {}
+export class CreateParkingHandoffDto extends ParkingCoordinatesDto {
+  @IsOptional()
+  @IsString()
+  spotId?: string;
+
+  @IsOptional()
+  @IsEnum(ParkingSaveSourceDto)
+  source?: ParkingSaveSourceDto;
+
+  @IsOptional()
+  @IsEnum(ParkingDetectionMethodDto)
+  detectionMethod?: ParkingDetectionMethodDto;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  @Max(1)
+  confidence?: number;
+}
+
+/**
+ * Sent by the app when it detects the user driving away from their saved
+ * parking spot (car Bluetooth connects + accelerometer reports driving).
+ * The released spot is the saved parking location, not where the phone is
+ * now; latitude/longitude are only a fallback when nothing is saved.
+ */
+export class DepartureEventDto {
+  @ValidateIf((dto) => dto.longitude !== undefined)
+  @IsNumber()
+  latitude?: number;
+
+  @ValidateIf((dto) => dto.latitude !== undefined)
+  @IsNumber()
+  longitude?: number;
+
+  @IsOptional()
+  @IsEnum(ParkingDetectionMethodDto)
+  detectionMethod?: ParkingDetectionMethodDto;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  @Max(1)
+  confidence?: number;
+}
 
 export class AcceptHandoffAndParkDto {
   @IsOptional()
@@ -86,6 +143,10 @@ export class SaveParkingLocationDto extends ParkingCoordinatesDto {
   @IsOptional()
   @IsEnum(ParkingSaveSourceDto)
   source?: ParkingSaveSourceDto;
+
+  @IsOptional()
+  @IsEnum(ParkingDetectionMethodDto)
+  detectionMethod?: ParkingDetectionMethodDto;
 
   @IsOptional()
   @IsEnum(ParkingCost)
@@ -167,8 +228,15 @@ const toParkingAreaTypeArray = ({ value }: { value: unknown }) => {
   return String(value).split(',').filter(Boolean);
 };
 
+const blankToUndefined = ({ value }: { value: unknown }) => {
+  if (typeof value !== 'string') return value;
+  const trimmed = value.trim();
+  return trimmed === '' ? undefined : trimmed;
+};
+
 export class CreateParkingAreaDto {
   @IsOptional()
+  @Transform(blankToUndefined)
   @IsString()
   name?: string;
 
@@ -220,11 +288,15 @@ export class CreateParkingAreaDto {
 }
 
 export class SubmitParkingAreaPointDto {
+  // Optional: users may add a spot without naming it. Blank strings are stored as null.
   @IsOptional()
+  @Transform(blankToUndefined)
   @IsString()
+  @MaxLength(100)
   name?: string;
 
   @IsOptional()
+  @Transform(blankToUndefined)
   @IsString()
   description?: string;
 
@@ -234,10 +306,13 @@ export class SubmitParkingAreaPointDto {
   @IsNumber()
   centerLng: number;
 
+  // Free / Paid selector on the "Add parking spot" form. Defaults to FREE.
   @IsOptional()
   @IsEnum(ParkingCost)
   parkingCost?: ParkingCost;
 
+  // Users often don't know the exact price, so the fee is optional even for PAID.
+  @IsOptional()
   @ValidateIf((dto) => dto.parkingCost === ParkingCost.PAID)
   @Type(() => Number)
   @IsNumber()

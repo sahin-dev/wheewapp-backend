@@ -24,8 +24,15 @@ export class FireBaseClient {
      * @param tokens FCM token(s)
      * @param title Notification title
      * @param body Notification body
+     * @param data Optional key/value data for deep linking when the push is tapped
+     *             (FCM data values must be strings; others are stringified)
      */
-    async sendPushNotification(tokens: string | string[], title: string, body: string) {
+    async sendPushNotification(
+        tokens: string | string[],
+        title: string,
+        body: string,
+        data?: Record<string, unknown>,
+    ) {
         try {
             if (!this.app) {
                 throw new Error("Firebase client is not configured correctly");
@@ -40,6 +47,13 @@ export class FireBaseClient {
             }
 
             const messaging = getMessaging(this.app);
+            const dataPayload = data
+                ? Object.fromEntries(
+                    Object.entries(data)
+                        .filter(([, value]) => value !== undefined && value !== null)
+                        .map(([key, value]) => [key, value instanceof Date ? value.toISOString() : String(value)]),
+                )
+                : undefined;
 
             if (Array.isArray(tokens)) {
                 const result = await messaging.sendEachForMulticast({
@@ -48,6 +62,7 @@ export class FireBaseClient {
                         title,
                         body
                     },
+                    ...(dataPayload ? { data: dataPayload } : {}),
                 });
                 this.logger.log(`Sent multicast notification. Success: ${result.successCount}, Failure: ${result.failureCount}`);
                 return result;
@@ -57,7 +72,8 @@ export class FireBaseClient {
                     notification: {
                         title,
                         body
-                    }
+                    },
+                    ...(dataPayload ? { data: dataPayload } : {}),
                 });
                 this.logger.log(`Sent notification successfully: ${result}`);
                 return result;

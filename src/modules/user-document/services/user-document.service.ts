@@ -322,6 +322,7 @@ export class UserDocumentService {
             id: true,
             fcm_token: true,
             nick_name: true,
+            name: true,
             email: true,
           },
         },
@@ -351,6 +352,7 @@ export class UserDocumentService {
             id: true,
             fcm_token: true,
             nick_name: true,
+            name: true,
             email: true,
           },
         },
@@ -365,8 +367,22 @@ export class UserDocumentService {
    * Get all user documents (admin only)
    * Can filter by userId if provided
    */
-  async getAllUserDocumentsForAdmin(userId?: string) {
+  async getAllUserDocumentsForAdmin(
+    userId?: string,
+    filters: { status?: 'pending' | 'verified' | 'all'; documentType?: string } = {},
+  ) {
     const whereClause: any = {};
+
+    // "pending" = uploaded but not yet approved: this is the admin's review queue.
+    if (filters.status === 'pending') {
+      whereClause.is_verified = false;
+    } else if (filters.status === 'verified') {
+      whereClause.is_verified = true;
+    }
+
+    if (filters.documentType) {
+      whereClause.document_type = filters.documentType;
+    }
 
     if (userId) {
       // If userId is provided, verify the user exists
@@ -388,11 +404,17 @@ export class UserDocumentService {
           select: {
             id: true,
             nick_name: true,
+            name: true,
             email: true,
+            licence_id: true,
+            is_vehicle_verified: true,
           },
         },
       },
-      orderBy: [{ user_id: 'asc' }, { expiry_date: 'asc' }],
+      orderBy:
+        filters.status === 'pending'
+          ? [{ createdAt: 'asc' }]
+          : [{ user_id: 'asc' }, { expiry_date: 'asc' }],
     });
 
     return documents.map((doc) => ({
@@ -409,6 +431,13 @@ export class UserDocumentService {
       updatedAt: doc.updatedAt,
       user: doc.user,
     }));
+  }
+
+  /**
+   * Number of uploaded documents waiting for admin approval (admin badge count).
+   */
+  async countPendingDocuments() {
+    return this.prismaService.userDocument.count({ where: { is_verified: false } });
   }
 
   /**

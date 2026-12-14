@@ -33,6 +33,7 @@ export enum EMIT_EVENTS  {
 
     // Park Relay Events
     PARK_RELAY_HANDOFF_NEARBY = "park-relay-handoff-nearby",
+    DOCUMENT_EXPIRY = "document-expiry",
 }
 
 export enum SUBSCRIBED_EVENTS {
